@@ -1,14 +1,18 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
-using System.Windows.Forms;
 using System.IO;
-using System.Net;
-using System.Data;
-using System.Threading.Tasks;
-using System.Reflection;
-using System.Text.RegularExpressions;
-using System.Text.Json;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Data;
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+using System.Windows.Forms;
 
 namespace PS5_Logo_Changer
 {
@@ -57,9 +61,28 @@ namespace PS5_Logo_Changer
         // Image display / action controls
         private PictureBox logoPictureBox;
         private Button browseLogoButton;
-        private Button uploadLogoButton;
+        private Button steamGridDbButton;
         private Button updateDescriptionButton;
-        private string selectedLogoPngPath = null;  // path chosen by Browse
+        private Button applyChangesButton;
+        private string selectedLogoPngPath = null;  // path chosen by Browse or SteamGridDB
+
+        // ---- Staged-upload workflow state ----
+        /// <summary>Working local copy of app.db downloaded on Connect. Kept open for staged edits.</summary>
+        private string localAppDbPath = null;
+        /// <summary>Running count of edits made to localAppDbPath since last Apply.</summary>
+        private int pendingChangesCount = 0;
+
+        /// <summary>One queued image upload (logo PNG → PS5 remote path).</summary>
+        private class PendingLogoUpload
+        {
+            public string ConceptName   { get; set; }
+            public string LocalFilePath { get; set; }
+            public string RemotePs5Path { get; set; }
+        }
+
+        /// <summary>Pending logo uploads keyed by ConceptName; overwritten if same game updated again.</summary>
+        private readonly Dictionary<string, PendingLogoUpload> pendingLogoUploads =
+            new Dictionary<string, PendingLogoUpload>(StringComparer.OrdinalIgnoreCase);
 
         public MainForm()
         {
@@ -425,7 +448,7 @@ namespace PS5_Logo_Changer
 
             // --- API Setup ---
             this.splitContainer.Panel2.Controls.Add(new Label {
-                Text = "API Setup - Dsiabled - Work in progress",
+                Text = "API Setup",
                 AutoSize = true,
                 Location = new Point(20, 135),
                 Font = new Font("Segoe UI", 13F, FontStyle.Bold),
@@ -436,7 +459,7 @@ namespace PS5_Logo_Changer
             var apiPanel = new Panel {
                 Location = new Point(20, 168),
                 Width = 650,
-                Height = 360,
+                Height = 340,
                 BackColor = Color.FromArgb(23, 28, 38),
                 BorderStyle = BorderStyle.None
             };
@@ -446,10 +469,79 @@ namespace PS5_Logo_Changer
             };
             this.splitContainer.Panel2.Controls.Add(apiPanel);
 
-            // 1. ScreenScraper.fr
+            // 1. SteamGridDB  (fully enabled)
+            bool sgInitialEnabled = settings.SteamGridDbEnabled;
+
+            var sgCheck = new CheckBox {
+                Text = "SteamGridDB",
+                Location = new Point(15, 15),
+                AutoSize = true,
+                Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(230, 236, 245),
+                BackColor = Color.Transparent,
+                Checked = sgInitialEnabled,
+                Enabled = true
+            };
+            apiPanel.Controls.Add(sgCheck);
+
+            var sgKeyLabel = new Label {
+                Text = "API Key:",
+                Location = new Point(35, 45),
+                AutoSize = true,
+                Font = new Font("Segoe UI", 9F),
+                ForeColor = sgInitialEnabled ? Color.FromArgb(200, 210, 225) : Color.FromArgb(100, 115, 135),
+                BackColor = Color.Transparent,
+                Enabled = sgInitialEnabled
+            };
+            apiPanel.Controls.Add(sgKeyLabel);
+
+            var sgKeyBox = new TextBox {
+                Location = new Point(125, 42),
+                Width = 350,
+                Text = settings.SteamGridDbApiKey ?? "",
+                Font = new Font("Segoe UI", 9F),
+                BackColor = sgInitialEnabled ? Color.FromArgb(24, 30, 40) : Color.FromArgb(20, 25, 34),
+                ForeColor = sgInitialEnabled ? Color.FromArgb(240, 244, 248) : Color.FromArgb(138, 153, 173),
+                BorderStyle = BorderStyle.FixedSingle,
+                Enabled = sgInitialEnabled
+            };
+            apiPanel.Controls.Add(sgKeyBox);
+
+            // Helper link label — guide user to get a free API key
+            var sgHelpLabel = new Label {
+                Text = "Get a free key at: steamgriddb.com → Sign in → Preferences → API",
+                Location = new Point(35, 68),
+                AutoSize = true,
+                Font = new Font("Segoe UI", 8F, FontStyle.Italic),
+                ForeColor = sgInitialEnabled ? Color.FromArgb(80, 140, 210) : Color.FromArgb(70, 85, 105),
+                BackColor = Color.Transparent,
+                Cursor = Cursors.Hand,
+                Enabled = sgInitialEnabled
+            };
+            sgHelpLabel.Click += (s, e) => {
+                try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo {
+                    FileName = "https://www.steamgriddb.com/profile/preferences/api",
+                    UseShellExecute = true
+                }); } catch { }
+            };
+            apiPanel.Controls.Add(sgHelpLabel);
+
+            // Wire checkbox to toggle the key controls
+            sgCheck.CheckedChanged += (s, e) => {
+                bool on = sgCheck.Checked;
+                sgKeyLabel.Enabled  = on;
+                sgKeyLabel.ForeColor = on ? Color.FromArgb(200, 210, 225) : Color.FromArgb(100, 115, 135);
+                sgKeyBox.Enabled    = on;
+                sgKeyBox.BackColor  = on ? Color.FromArgb(24, 30, 40) : Color.FromArgb(20, 25, 34);
+                sgKeyBox.ForeColor  = on ? Color.FromArgb(240, 244, 248) : Color.FromArgb(138, 153, 173);
+                sgHelpLabel.Enabled   = on;
+                sgHelpLabel.ForeColor = on ? Color.FromArgb(80, 140, 210) : Color.FromArgb(70, 85, 105);
+            };
+
+            // 2. ScreenScraper.fr
             var ssCheck = new CheckBox {
                 Text = "ScreenScraper.fr",
-                Location = new Point(15, 15),
+                Location = new Point(15, 100),
                 AutoSize = true,
                 Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(138, 153, 173),
@@ -461,7 +553,7 @@ namespace PS5_Logo_Changer
 
             var ssUserLabel = new Label {
                 Text = "Username:",
-                Location = new Point(35, 45),
+                Location = new Point(35, 130),
                 AutoSize = true,
                 Font = new Font("Segoe UI", 9F),
                 ForeColor = Color.FromArgb(100, 115, 135),
@@ -471,7 +563,7 @@ namespace PS5_Logo_Changer
             apiPanel.Controls.Add(ssUserLabel);
 
             var ssUserBox = new TextBox {
-                Location = new Point(125, 42),
+                Location = new Point(125, 127),
                 Width = 220,
                 Text = settings.ScreenScraperUsername ?? "",
                 Font = new Font("Segoe UI", 9F),
@@ -484,7 +576,7 @@ namespace PS5_Logo_Changer
 
             var ssPassLabel = new Label {
                 Text = "Password:",
-                Location = new Point(35, 75),
+                Location = new Point(35, 160),
                 AutoSize = true,
                 Font = new Font("Segoe UI", 9F),
                 ForeColor = Color.FromArgb(100, 115, 135),
@@ -494,7 +586,7 @@ namespace PS5_Logo_Changer
             apiPanel.Controls.Add(ssPassLabel);
 
             var ssPassBox = new TextBox {
-                Location = new Point(125, 72),
+                Location = new Point(125, 157),
                 Width = 220,
                 Text = settings.ScreenScraperPassword ?? "",
                 Font = new Font("Segoe UI", 9F),
@@ -506,10 +598,10 @@ namespace PS5_Logo_Changer
             };
             apiPanel.Controls.Add(ssPassBox);
 
-            // 2. Launchbox
+            // 3. Launchbox
             var lbCheck = new CheckBox {
                 Text = "Launchbox",
-                Location = new Point(15, 125),
+                Location = new Point(15, 200),
                 AutoSize = true,
                 Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(138, 153, 173),
@@ -518,42 +610,6 @@ namespace PS5_Logo_Changer
                 Enabled = false
             };
             apiPanel.Controls.Add(lbCheck);
-
-            // 3. SteamGridDB
-            var sgCheck = new CheckBox {
-                Text = "SteamGridDB",
-                Location = new Point(15, 175),
-                AutoSize = true,
-                Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
-                ForeColor = Color.FromArgb(138, 153, 173),
-                BackColor = Color.Transparent,
-                Checked = false,
-                Enabled = false
-            };
-            apiPanel.Controls.Add(sgCheck);
-
-            var sgKeyLabel = new Label {
-                Text = "API Key:",
-                Location = new Point(35, 205),
-                AutoSize = true,
-                Font = new Font("Segoe UI", 9F),
-                ForeColor = Color.FromArgb(100, 115, 135),
-                BackColor = Color.Transparent,
-                Enabled = false
-            };
-            apiPanel.Controls.Add(sgKeyLabel);
-
-            var sgKeyBox = new TextBox {
-                Location = new Point(125, 202),
-                Width = 350,
-                Text = settings.SteamGridDbApiKey ?? "",
-                Font = new Font("Segoe UI", 9F),
-                BackColor = Color.FromArgb(20, 25, 34),
-                ForeColor = Color.FromArgb(138, 153, 173),
-                BorderStyle = BorderStyle.FixedSingle,
-                Enabled = false
-            };
-            apiPanel.Controls.Add(sgKeyBox);
 
             // Go Back Button
             var goBackButton = new Button {
@@ -801,6 +857,7 @@ namespace PS5_Logo_Changer
             resultsDataGridView.AlternatingRowsDefaultCellStyle.Font = new Font("Segoe UI", 9F);
 
             resultsDataGridView.Click += ResultsDataGridView_Click;
+            resultsDataGridView.KeyUp += (s, e) => ResultsDataGridView_Click(s, e);
             resultsDataGridView.Resize += (s, e) => AdjustColumnWidths();
             this.splitContainer.Panel2.Controls.Add(resultsDataGridView);
 
@@ -879,12 +936,39 @@ namespace PS5_Logo_Changer
             };
             this.splitContainer.Panel2.Controls.Add(logoPictureBox);
 
-            // ---- Browse Button ----
-            browseLogoButton = new Button {
-                Text = "Browse PNG...",
-                Width = 130,
+            // ---- SteamGridDB Lookup Button (left) + Browse PNG Button (right) ----
+            bool sgdbAvailable = settings.SteamGridDbEnabled && !string.IsNullOrWhiteSpace(settings.SteamGridDbApiKey);
+
+            steamGridDbButton = new Button {
+                Text = "⬇ SteamGridDB",
+                Width = 138,
                 Height = 28,
                 Location = new Point(rightX, contentTop + 276),
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                ForeColor = sgdbAvailable ? Color.FromArgb(235, 240, 248) : Color.FromArgb(100, 115, 135),
+                BackColor = sgdbAvailable ? Color.FromArgb(34, 41, 54) : Color.FromArgb(25, 30, 40),
+                Enabled = sgdbAvailable
+            };
+            steamGridDbButton.FlatAppearance.BorderSize = 1;
+            steamGridDbButton.FlatAppearance.BorderColor = sgdbAvailable
+                ? Color.FromArgb(58, 70, 90) : Color.FromArgb(40, 48, 60);
+            steamGridDbButton.FlatAppearance.MouseOverBackColor = Color.FromArgb(46, 56, 72);
+            steamGridDbButton.Click += SteamGridDbLookupButton_Click;
+            this.splitContainer.Panel2.Controls.Add(steamGridDbButton);
+
+            // Tooltip to guide users if SGDB is not configured
+            var sgdbTip = new ToolTip();
+            sgdbTip.SetToolTip(steamGridDbButton,
+                sgdbAvailable
+                    ? "Search SteamGridDB for a logo using the selected game name"
+                    : "Enable SteamGridDB and add your API key in Settings to use this feature");
+
+            browseLogoButton = new Button {
+                Text = "Browse PNG...",
+                Width = 120,
+                Height = 28,
+                Location = new Point(rightX + 146, contentTop + 276),
                 FlatStyle = FlatStyle.Flat,
                 Font = new Font("Segoe UI", 9F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(235, 240, 248),
@@ -910,41 +994,46 @@ namespace PS5_Logo_Changer
             };
             this.splitContainer.Panel2.Controls.Add(chosenFileLabel);
 
-            // ---- Upload Button (disabled until Browse) ----
-            uploadLogoButton = new Button {
-                Text = "Upload Logo",
-                Width = 130,
-                Height = 30,
-                Location = new Point(rightX, contentTop + 328),
-                FlatStyle = FlatStyle.Flat,
-                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
-                ForeColor = Color.White,
-                BackColor = Color.FromArgb(45, 135, 245),
-                Enabled = !string.IsNullOrEmpty(selectedLogoPngPath) // disabled until Browse
-            };
-            uploadLogoButton.FlatAppearance.BorderSize = 1;
-            uploadLogoButton.FlatAppearance.BorderColor = Color.FromArgb(90, 170, 255);
-            uploadLogoButton.FlatAppearance.MouseOverBackColor = Color.FromArgb(65, 155, 255);
-            uploadLogoButton.Click += UploadLogoButton_Click;
-            this.splitContainer.Panel2.Controls.Add(uploadLogoButton);
-
             // ---- Note for user ----
             var noteLabel = new Label {
                 Text = "ℹ️ If the game has NO existing logo, the change is instant.\n" +
-                       "   If a logo already exists, a console restart may be\n" +
-                       "   required to see the updated logo.",
+                       "   Otherwise, open/close the game to refresh the logo.",
                 AutoSize = false,
                 Width = rightW,
-                Height = 65,
-                Location = new Point(rightX, contentTop + 365),
+                Height = 55,
+                Location = new Point(rightX, contentTop + 332),
                 Font = new Font("Segoe UI", 8.5F, FontStyle.Italic),
                 ForeColor = Color.FromArgb(138, 153, 173),
                 BackColor = Color.Transparent
             };
             this.splitContainer.Panel2.Controls.Add(noteLabel);
 
+            // ---- Apply Changes Button (centered, disabled until a change is staged) ----
+            int applyBtnWidth = 165;
+            int applyBtnX = rightX + (rightW - applyBtnWidth) / 2;
+            applyChangesButton = new Button {
+                Name    = "applyChangesButton",
+                Text    = "Apply Changes",
+                Width   = applyBtnWidth,
+                Height  = 33,
+                Location = new Point(applyBtnX, contentTop + 400),
+                FlatStyle = FlatStyle.Flat,
+                Font    = new Font("Segoe UI", 9.5F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(138, 153, 173),
+                BackColor = Color.FromArgb(45, 55, 72),
+                Enabled = false
+            };
+            applyChangesButton.FlatAppearance.BorderSize  = 1;
+            applyChangesButton.FlatAppearance.BorderColor = Color.FromArgb(58, 70, 90);
+            applyChangesButton.Click += ApplyChangesButton_Click;
+            this.splitContainer.Panel2.Controls.Add(applyChangesButton);
+
+            // If we are resuming with pending changes, restore the button state
+            if (pendingChangesCount > 0)
+                UpdateApplyChangesButton();
+
             // ---- Debug Log (bottom, full width) ----
-            int belowTable = contentTop + 450;
+            int belowTable = contentTop + 480;
 
             this.splitContainer.Panel2.Controls.Add(new Label {
                 Text = "Debug Log:",
@@ -986,6 +1075,69 @@ namespace PS5_Logo_Changer
             }
         }
 
+        // -----------------------------------------------------------------------
+        // Helper: update the Apply Changes button text + appearance
+        // -----------------------------------------------------------------------
+        private void UpdateApplyChangesButton()
+        {
+            if (applyChangesButton == null || applyChangesButton.IsDisposed) return;
+
+            if (pendingChangesCount > 0)
+            {
+                applyChangesButton.Text      = $"Apply Changes ({pendingChangesCount})";
+                applyChangesButton.Enabled   = true;
+                applyChangesButton.ForeColor = Color.White;
+                applyChangesButton.BackColor = Color.FromArgb(46, 160, 67);
+                applyChangesButton.FlatAppearance.BorderColor       = Color.FromArgb(56, 180, 80);
+                applyChangesButton.FlatAppearance.MouseOverBackColor = Color.FromArgb(55, 185, 78);
+            }
+            else
+            {
+                applyChangesButton.Text      = "Apply Changes";
+                applyChangesButton.Enabled   = false;
+                applyChangesButton.ForeColor = Color.FromArgb(138, 153, 173);
+                applyChangesButton.BackColor = Color.FromArgb(45, 55, 72);
+                applyChangesButton.FlatAppearance.BorderColor        = Color.FromArgb(58, 70, 90);
+                applyChangesButton.FlatAppearance.MouseOverBackColor  = Color.FromArgb(45, 55, 72);
+            }
+        }
+
+        // -----------------------------------------------------------------------
+        // Cleanup local DB temp file
+        // -----------------------------------------------------------------------
+        private void CleanupLocalDb()
+        {
+            if (!string.IsNullOrEmpty(localAppDbPath))
+            {
+                try { if (File.Exists(localAppDbPath)) File.Delete(localAppDbPath); } catch { }
+                localAppDbPath = null;
+            }
+        }
+
+        // -----------------------------------------------------------------------
+        // FormClosing — warn user if they have unapplied staged changes
+        // -----------------------------------------------------------------------
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (pendingChangesCount > 0)
+            {
+                var result = MessageBox.Show(
+                    $"You have {pendingChangesCount} unapplied change(s) that have NOT been uploaded to your PS5.\n\n" +
+                    "Are you sure you want to exit without applying them?",
+                    "Unapplied Changes",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+
+                if (result == DialogResult.No)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+            }
+            CleanupLocalDb();
+            base.OnFormClosing(e);
+        }
+
         private bool TryGetConnectionParams(out string ip, out int port)
         {
             ip = settings.FtpIpAddress?.Trim() ?? "";
@@ -1007,6 +1159,25 @@ namespace PS5_Logo_Changer
         {
             if (!TryGetConnectionParams(out string ip, out int port)) return;
 
+            // Warn if unapplied staged changes would be discarded by reconnecting
+            if (pendingChangesCount > 0)
+            {
+                var confirm = MessageBox.Show(
+                    $"You have {pendingChangesCount} unapplied change(s) staged locally.\n\n" +
+                    "Reconnecting will download a fresh copy of app.db from the PS5 and discard your local changes.\n\n" +
+                    "Do you want to discard them and reconnect?",
+                    "Unapplied Changes",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+                if (confirm != DialogResult.Yes) return;
+
+                // Discard staged state
+                pendingLogoUploads.Clear();
+                pendingChangesCount = 0;
+                UpdateApplyChangesButton();
+                CleanupLocalDb();
+            }
+
             var statusLabel = this.splitContainer.Panel2.Controls.Find("statusLabel", true).FirstOrDefault() as Label;
             if (statusLabel != null) { statusLabel.Text = "●  Connecting..."; statusLabel.ForeColor = Color.FromArgb(255, 204, 0); }
 
@@ -1020,7 +1191,12 @@ namespace PS5_Logo_Changer
                 string tempDbPath = await DownloadDatabaseFromFtpAsync(ip, port);
                 if (string.IsNullOrEmpty(tempDbPath)) throw new Exception("Failed to download database");
                 LogDebug("Download successful. Reading DB...");
-                await ReadSqliteDatabaseAndPopulateGridAsync(tempDbPath);
+
+                // Store as the working local copy for the staged-edit workflow
+                CleanupLocalDb();
+                localAppDbPath = tempDbPath;
+
+                await ReadSqliteDatabaseAndPopulateGridAsync(localAppDbPath);
                 if (statusLabel != null) { statusLabel.Text = "●  Connected"; statusLabel.ForeColor = Color.FromArgb(46, 229, 157); }
                 LogDebug("Database read successfully");
                 // No success popup — status indicator is enough
@@ -1034,11 +1210,128 @@ namespace PS5_Logo_Changer
             finally { connectButton.Enabled = true; this.Cursor = Cursors.Default; }
         }
 
-        private void BrowseLogoButton_Click(object sender, EventArgs e)
+        private async void SteamGridDbLookupButton_Click(object sender, EventArgs e)
+        {
+            // --- Guard: game must be selected ---
+            if (resultsDataGridView == null || resultsDataGridView.SelectedRows.Count == 0)
+            {
+                MessageBox.Show("Please select a game row first.", "No Selection",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            // --- Guard: must be connected to PS5 (local app.db exists) ---
+            if (string.IsNullOrEmpty(localAppDbPath) || !File.Exists(localAppDbPath))
+            {
+                MessageBox.Show(
+                    "No local app.db found. Please click \"Connect\" first to download a copy from your PS5.",
+                    "Not Connected", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            // --- Guard: SteamGridDB must be enabled & key present ---
+            if (!settings.SteamGridDbEnabled || string.IsNullOrWhiteSpace(settings.SteamGridDbApiKey))
+            {
+                MessageBox.Show(
+                    "SteamGridDB is not configured.\n\nPlease enable it and add your API key in Settings.",
+                    "SteamGridDB Not Configured", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            string gameName    = GetCellValue(resultsDataGridView.SelectedRows[0], "Game");
+            string apiKey      = settings.SteamGridDbApiKey.Trim();
+            string sanitized   = SanitizeGameName(gameName);
+
+            steamGridDbButton.Enabled = false;
+            browseLogoButton.Enabled  = false;
+            this.Cursor = Cursors.WaitCursor;
+            LogDebug($"[SteamGridDB] Searching for: {gameName}");
+
+            try
+            {
+                // ---- Step 1: Search for the game ----
+                List<SteamGridGame> games = await SteamGridDbService.SearchGameAsync(gameName, apiKey);
+
+                if (games.Count == 0)
+                {
+                    MessageBox.Show(
+                        $"No games found on SteamGridDB matching:\n\"{gameName}\"\n\nTry a shorter or different title.",
+                        "No Results", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    LogDebug("[SteamGridDB] No game results found.");
+                    return;
+                }
+
+                LogDebug($"[SteamGridDB] Found {games.Count} game match(es). Using: {games[0].Name} (id={games[0].Id})");
+
+                // Use the top autocomplete result (best match)
+                SteamGridGame chosenGame = games[0];
+
+                // ---- Step 2: Fetch logos for that game ----
+                List<SteamGridLogo> logos = await SteamGridDbService.GetLogosAsync(chosenGame.Id, apiKey);
+
+                if (logos.Count == 0)
+                {
+                    MessageBox.Show(
+                        $"No logos found on SteamGridDB for:\n\"{chosenGame.Name}\"\n\nTry browsing steamgriddb.com manually.",
+                        "No Logos Found", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    LogDebug("[SteamGridDB] No logos found.");
+                    return;
+                }
+
+                LogDebug($"[SteamGridDB] {logos.Count} logo(s) found. Opening picker...");
+
+                // ---- Step 3: Show picker dialog ----
+                SteamGridLogo picked;
+                using (var picker = new SteamGridLogoPickerForm(chosenGame.Name, logos))
+                {
+                    if (picker.ShowDialog(this) != DialogResult.OK || picker.SelectedLogo == null)
+                    {
+                        LogDebug("[SteamGridDB] User cancelled logo picker.");
+                        return;
+                    }
+                    picked = picker.SelectedLogo;
+                }
+
+                LogDebug($"[SteamGridDB] Logo selected (id={picked.Id}). Downloading...");
+
+                // ---- Step 4: Download to temp & automatically stage ----
+                string tempPath = await SteamGridDbService.DownloadLogoToTempAsync(picked.Url, sanitized);
+                selectedLogoPngPath = tempPath;
+
+                var lbl = this.splitContainer.Panel2.Controls.Find("chosenFileLabel", true).FirstOrDefault() as Label;
+                if (lbl != null) lbl.Text = Path.GetFileName(selectedLogoPngPath);
+
+                // Automatically stage the selected logo
+                await StageLogoForSelectedGameAsync(selectedLogoPngPath);
+
+                LogDebug($"[SteamGridDB] Logo ready and staged: {selectedLogoPngPath}");
+            }
+            catch (Exception ex)
+            {
+                LogDebug("[SteamGridDB] Error: " + ex.Message);
+                MessageBox.Show(ex.Message, "SteamGridDB Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                steamGridDbButton.Enabled = settings.SteamGridDbEnabled && !string.IsNullOrWhiteSpace(settings.SteamGridDbApiKey);
+                browseLogoButton.Enabled  = true;
+                this.Cursor = Cursors.Default;
+            }
+        }
+
+        private async void BrowseLogoButton_Click(object sender, EventArgs e)
         {
             if (resultsDataGridView == null || resultsDataGridView.SelectedRows.Count == 0)
             {
                 MessageBox.Show("Please select a game row first.", "No Selection", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (string.IsNullOrEmpty(localAppDbPath) || !File.Exists(localAppDbPath))
+            {
+                MessageBox.Show(
+                    "No local app.db found. Please click \"Connect\" first to download a copy from your PS5.",
+                    "Not Connected", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
@@ -1056,53 +1349,39 @@ namespace PS5_Logo_Changer
             var lbl = this.splitContainer.Panel2.Controls.Find("chosenFileLabel", true).FirstOrDefault() as Label;
             if (lbl != null) lbl.Text = Path.GetFileName(selectedLogoPngPath);
 
-            // Enable Upload button now that a file is selected
-            if (uploadLogoButton != null) uploadLogoButton.Enabled = true;
-
-            // Show a local preview of the selected PNG
-            try
-            {
-                var img = Image.FromFile(selectedLogoPngPath);
-                if (logoPictureBox != null) logoPictureBox.Image = img;
-            }
-            catch { }
-
-            LogDebug("Selected file: " + selectedLogoPngPath);
+            // Automatically stage the selected logo
+            await StageLogoForSelectedGameAsync(selectedLogoPngPath);
         }
 
-        private async void UploadLogoButton_Click(object sender, EventArgs e)
+        private async Task<bool> StageLogoForSelectedGameAsync(string filePath)
         {
-            if (!TryGetConnectionParams(out string ip, out int port)) return;
-
+            // ---- Guards ----
             if (resultsDataGridView == null || resultsDataGridView.SelectedRows.Count == 0)
             {
                 MessageBox.Show("Please select a game row first.", "No Selection", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
+                return false;
             }
 
-            if (string.IsNullOrEmpty(selectedLogoPngPath) || !File.Exists(selectedLogoPngPath))
+            if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
             {
-                MessageBox.Show("Please use Browse to select a PNG file first.", "No File Selected", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
+                MessageBox.Show("Selected image file not found.", "File Not Found", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
             }
 
             string conceptName = GetCellValue(resultsDataGridView.SelectedRows[0], "Game");
             if (string.IsNullOrEmpty(conceptName))
             {
                 MessageBox.Show("Selected row has no game name.", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return;
+                return false;
             }
 
-            // Critical warning confirmation before modifying / overwriting database on PS5
-            string warningMessage = "::WARNING::\r\n" +
-                                   "This app is about to copy and overwrite the app.db on your /system_ex/ folder.\r\n" +
-                                   "Make sure all games/apps are closed on the PS5 before proceeding.\r\n\r\n" +
-                                   "DB Rebuild or Kernel Panic can occur; Use at your own risk";
-            var warnConfirm = MessageBox.Show(warningMessage, "::WARNING::", MessageBoxButtons.OKCancel, MessageBoxIcon.Error);
-            if (warnConfirm != DialogResult.OK)
+            // ---- Require a local DB copy (must have connected first) ----
+            if (string.IsNullOrEmpty(localAppDbPath) || !File.Exists(localAppDbPath))
             {
-                LogDebug("Upload cancelled by user.");
-                return;
+                MessageBox.Show(
+                    "No local app.db found. Please click \"Connect\" first to download a copy from your PS5.",
+                    "Not Connected", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
             }
 
             string sanitizedName = SanitizeGameName(conceptName);
@@ -1110,88 +1389,81 @@ namespace PS5_Logo_Changer
             if (!saveDir.StartsWith("/")) saveDir = "/" + saveDir;
             if (!saveDir.EndsWith("/")) saveDir += "/";
             string remoteLogoPath = saveDir + sanitizedName + ".png";
-            string localPngPath   = selectedLogoPngPath;
 
-            LogDebug("Game: " + conceptName);
-            LogDebug("Sanitized: " + sanitizedName);
-            LogDebug("Remote logo path: " + remoteLogoPath);
-            LogDebug("Local PNG: " + localPngPath);
+            LogDebug($"[Update Logo] Staging logo for '{conceptName}'");
+            LogDebug($"[Update Logo] Remote target: {remoteLogoPath}");
+            LogDebug($"[Update Logo] Local PNG: {filePath}");
 
-            uploadLogoButton.Enabled = false;
-            browseLogoButton.Enabled = false;
-            this.Cursor = Cursors.WaitCursor;
-            string tempDbPath    = null;
-            string uploadCopyPath = null;
-
+            // ---- A) Update local app.db ----
             try
             {
-                // A) Upload PNG to FTP
-                LogDebug("Uploading logo PNG to FTP...");
-                await UploadFileToFtpAsync(ip, port, localPngPath, remoteLogoPath);
-                LogDebug("Logo PNG uploaded.");
-
-                // B) Download app.db
-                LogDebug("Downloading app.db...");
-                tempDbPath = await DownloadDatabaseFromFtpAsync(ip, port);
-                if (string.IsNullOrEmpty(tempDbPath)) throw new Exception("Failed to download app.db");
-                LogDebug("app.db downloaded.");
-
-                // C) Update database
-                LogDebug("Updating database...");
-                int rowsAffected = await UpdateLogoInDatabaseAsync(tempDbPath, conceptName, remoteLogoPath);
+                int rowsAffected = await UpdateLogoInDatabaseAsync(localAppDbPath, conceptName, remoteLogoPath);
                 if (rowsAffected == 0)
                 {
-                    LogDebug("WARNING: UPDATE affected 0 rows.");
+                    LogDebug("[Update Logo] WARNING: UPDATE affected 0 rows.");
                     MessageBox.Show(
                         "UPDATE affected 0 rows.\nConceptName: '" + conceptName + "'\nVerify it matches exactly in the DB.",
                         "Warning", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return;
+                    return false;
                 }
-                LogDebug("Database updated. Rows affected: " + rowsAffected);
-
-                // D) Create upload copy
-                LogDebug("Creating upload copy of updated database...");
-                uploadCopyPath = Path.Combine(Path.GetTempPath(), "app_upload_" + Guid.NewGuid().ToString("N") + ".db");
-                using (var src = new FileStream(tempDbPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                using (var dst = new FileStream(uploadCopyPath, FileMode.Create, FileAccess.Write, FileShare.None))
-                    await src.CopyToAsync(dst);
-                LogDebug("Upload copy created.");
-
-                // E) Upload modified app.db back
-                LogDebug("Uploading updated app.db...");
-                await UploadFileToFtpAsync(ip, port, uploadCopyPath, "/system_data/priv/mms/app.db");
-                LogDebug("app.db uploaded.");
-
-                // F) Refresh grid
-                LogDebug("Refreshing data grid...");
-                string tempDbPath2 = await DownloadDatabaseFromFtpAsync(ip, port);
-                if (!string.IsNullOrEmpty(tempDbPath2))
-                    await ReadSqliteDatabaseAndPopulateGridAsync(tempDbPath2);
-
-                LogDebug("Upload completed!");
-                MessageBox.Show(
-                    "Logo updated!\n\nGame: " + conceptName + "\nPath: " + remoteLogoPath,
-                    "Success", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                LogDebug($"[Update Logo] Local DB updated ({rowsAffected} row(s) affected).");
             }
             catch (Exception ex)
             {
-                LogDebug("Error: " + ex.Message);
-                MessageBox.Show("Failed to upload logo: " + ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                LogDebug("[Update Logo] DB update error: " + ex.Message);
+                MessageBox.Show("Failed to update local database: " + ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return false;
             }
-            finally
+
+            // ---- B) Update in-memory grid ----
+            var gridRow = resultsDataGridView.SelectedRows[0];
+            if (gridRow.DataGridView.Columns.Contains("Logo Path"))
+                gridRow.Cells["Logo Path"].Value = remoteLogoPath;
+            foreach (DataRow dr in masterGameTable.Rows)
             {
-                if (!string.IsNullOrEmpty(tempDbPath))
-                    try { if (File.Exists(tempDbPath)) File.Delete(tempDbPath); } catch { }
-                if (!string.IsNullOrEmpty(uploadCopyPath))
-                    try { if (File.Exists(uploadCopyPath)) File.Delete(uploadCopyPath); } catch { }
-                uploadLogoButton.Enabled = true;
-                browseLogoButton.Enabled = true;
-                this.Cursor = Cursors.Default;
+                if ((dr["Game"]?.ToString() ?? "") == conceptName)
+                {
+                    dr["Logo Path"] = remoteLogoPath;
+                    break;
+                }
             }
+
+            // ---- C) Queue image for FTP upload ----
+            pendingLogoUploads[conceptName] = new PendingLogoUpload
+            {
+                ConceptName   = conceptName,
+                LocalFilePath = filePath,
+                RemotePs5Path = remoteLogoPath
+            };
+
+            // ---- D) Update local preview ----
+            try
+            {
+                using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var tempImg = Image.FromStream(fs))
+                {
+                    var displayImg = new Bitmap(tempImg);
+                    if (logoPictureBox != null)
+                    {
+                        var old = logoPictureBox.Image;
+                        logoPictureBox.Image = displayImg;
+                        old?.Dispose();
+                    }
+                }
+            }
+            catch { }
+
+            // ---- E) Increment staging counter & update Apply Changes button ----
+            pendingChangesCount++;
+            UpdateApplyChangesButton();
+
+            LogDebug($"[Update Logo] Staged successfully. Pending changes: {pendingChangesCount}");
+            return true;
         }
 
         private async void UpdateDescriptionButton_Click(object sender, EventArgs e)
         {
+            // ---- Guards ----
             if (resultsDataGridView == null || resultsDataGridView.SelectedRows.Count == 0)
             {
                 MessageBox.Show("Please select a game row first.", "No Selection", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -1205,17 +1477,36 @@ namespace PS5_Logo_Changer
                 return;
             }
 
-            string newDesc = descriptionTextBox != null ? descriptionTextBox.Text : null;
-            if (!string.IsNullOrEmpty(newDesc) && newDesc.Length > 150)
+            // ---- Require a local DB copy (must have connected first) ----
+            if (string.IsNullOrEmpty(localAppDbPath) || !File.Exists(localAppDbPath))
             {
-                newDesc = newDesc.Substring(0, 150);
-            }
-            if (string.IsNullOrWhiteSpace(newDesc))
-            {
-                newDesc = null;
+                MessageBox.Show(
+                    "No local app.db found. Please click \"Connect\" first to download a copy from your PS5.",
+                    "Not Connected", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
             }
 
-            // Update in-memory table first
+            string newDesc = descriptionTextBox != null ? descriptionTextBox.Text : null;
+            if (!string.IsNullOrEmpty(newDesc) && newDesc.Length > 150)
+                newDesc = newDesc.Substring(0, 150);
+            if (string.IsNullOrWhiteSpace(newDesc))
+                newDesc = null;
+
+            // ---- A) Update local app.db ----
+            try
+            {
+                LogDebug($"[Update Description] Staging description for '{conceptName}'...");
+                int rowsAffected = await UpdateDescriptionInDatabaseAsync(localAppDbPath, conceptName, newDesc);
+                LogDebug($"[Update Description] Local DB updated ({rowsAffected} row(s) affected).");
+            }
+            catch (Exception ex)
+            {
+                LogDebug("[Update Description] DB update error: " + ex.Message);
+                MessageBox.Show("Failed to update local database: " + ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            // ---- B) Update in-memory grid ----
             var row = resultsDataGridView.SelectedRows[0];
             if (row.DataGridView.Columns.Contains("Description"))
                 row.Cells["Description"].Value = newDesc ?? "";
@@ -1228,69 +1519,148 @@ namespace PS5_Logo_Changer
                 }
             }
 
-            if (!TryGetConnectionParams(out string ip, out int port))
+            // ---- C) Increment staging counter & update Apply Changes button ----
+            pendingChangesCount++;
+            UpdateApplyChangesButton();
+
+            LogDebug($"[Update Description] Staged successfully. Pending changes: {pendingChangesCount}");
+        }
+
+        // -----------------------------------------------------------------------
+        // Apply Changes — batch upload everything staged to the PS5
+        // -----------------------------------------------------------------------
+        private async void ApplyChangesButton_Click(object sender, EventArgs e)
+        {
+            if (pendingChangesCount == 0) return;
+
+            if (string.IsNullOrEmpty(localAppDbPath) || !File.Exists(localAppDbPath))
             {
-                LogDebug("Description updated locally for: " + conceptName);
-                MessageBox.Show("Description updated in table for '" + conceptName + "'. Connect to FTP to save changes to PS5.", "Updated Locally", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("Local app.db is missing. Please reconnect to your PS5.", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
-            string warningMessage = "::WARNING::\r\n" +
-                                   "This app is about to copy and overwrite the app.db on your /system_ex/ folder.\r\n" +
-                                   "Make sure all games/apps are closed on the PS5 before proceeding.\r\n\r\n" +
-                                   "DB Rebuild or Kernel Panic can occur; Use at your own risk";
-            var warnConfirm = MessageBox.Show(warningMessage, "::WARNING::", MessageBoxButtons.OKCancel, MessageBoxIcon.Error);
+            if (!TryGetConnectionParams(out string ip, out int port)) return;
+
+            // ---- Build summary for warning dialog ----
+            int imageCount = pendingLogoUploads.Count;
+            string summary = $"Pending changes to upload:\n" +
+                             $"  • {imageCount} logo image(s) to upload to PS5\n" +
+                             $"  • {pendingChangesCount} total modification(s) recorded in app.db\n\n";
+
+            string warningMessage =
+                "::WARNING::\n" +
+                "This will upload the modified app.db to your PS5 and any staged logo images.\n" +
+                "Make sure all games and apps are CLOSED on the PS5 before proceeding.\n\n" +
+                summary +
+                "DB Rebuild or Kernel Panic can occur; use at your own risk.";
+
+            var warnConfirm = MessageBox.Show(warningMessage, "::WARNING:: — Apply Changes", MessageBoxButtons.OKCancel, MessageBoxIcon.Error);
             if (warnConfirm != DialogResult.OK)
             {
-                LogDebug("Description update cancelled by user.");
+                LogDebug("[Apply Changes] Cancelled by user.");
                 return;
             }
 
+            // ---- Lock UI ----
+            applyChangesButton.Enabled      = false;
             if (updateDescriptionButton != null) updateDescriptionButton.Enabled = false;
+            if (browseLogoButton  != null) browseLogoButton.Enabled  = false;
+            if (steamGridDbButton != null) steamGridDbButton.Enabled = false;
+            if (connectButton     != null) connectButton.Enabled     = false;
             this.Cursor = Cursors.WaitCursor;
-            string tempDbPath = null;
+
             string uploadCopyPath = null;
+            bool imagesOk = true;
 
             try
             {
-                LogDebug("Downloading app.db for description update...");
-                tempDbPath = await DownloadDatabaseFromFtpAsync(ip, port);
-                if (string.IsNullOrEmpty(tempDbPath)) throw new Exception("Failed to download app.db");
+                // ---- Step 1: Upload staged images ----
+                if (imageCount > 0)
+                {
+                    LogDebug($"[Apply Changes] Uploading {imageCount} image(s)...");
+                    foreach (var upload in pendingLogoUploads.Values)
+                    {
+                        LogDebug($"[Apply Changes] → {Path.GetFileName(upload.LocalFilePath)} → {upload.RemotePs5Path}");
+                        try
+                        {
+                            await UploadFileToFtpAsync(ip, port, upload.LocalFilePath, upload.RemotePs5Path);
+                            LogDebug($"[Apply Changes]   ✓ Image uploaded.");
+                        }
+                        catch (Exception imgEx)
+                        {
+                            LogDebug($"[Apply Changes]   ✗ Image upload FAILED: {imgEx.Message}");
+                            MessageBox.Show(
+                                $"Failed to upload image for '{upload.ConceptName}':\n{imgEx.Message}\n\n" +
+                                "The app.db will NOT be uploaded to prevent broken logo references.\n" +
+                                "Fix your connection and click 'Apply Changes' again.",
+                                "Image Upload Failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            imagesOk = false;
+                            break;
+                        }
+                    }
+                }
 
-                LogDebug("Updating description in database...");
-                int rowsAffected = await UpdateDescriptionInDatabaseAsync(tempDbPath, conceptName, newDesc);
-                LogDebug("Description update affected: " + rowsAffected + " row(s)");
+                if (!imagesOk)
+                {
+                    LogDebug("[Apply Changes] Aborting — image upload failed. app.db NOT uploaded.");
+                    return;
+                }
 
+                // ---- Step 2: Upload modified app.db ----
+                LogDebug("[Apply Changes] Creating upload copy of app.db...");
                 uploadCopyPath = Path.Combine(Path.GetTempPath(), "app_upload_" + Guid.NewGuid().ToString("N") + ".db");
-                using (var src = new FileStream(tempDbPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var src = new FileStream(localAppDbPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                 using (var dst = new FileStream(uploadCopyPath, FileMode.Create, FileAccess.Write, FileShare.None))
                     await src.CopyToAsync(dst);
 
-                LogDebug("Uploading updated app.db...");
+                LogDebug("[Apply Changes] Uploading app.db to /system_data/priv/mms/app.db...");
                 await UploadFileToFtpAsync(ip, port, uploadCopyPath, "/system_data/priv/mms/app.db");
-                LogDebug("app.db uploaded successfully.");
+                LogDebug("[Apply Changes] app.db uploaded successfully.");
 
-                MessageBox.Show("Description updated successfully on PS5!\n\nGame: " + conceptName, "Success", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                // ---- Step 3: Reset staging state ----
+                int appliedImages  = pendingLogoUploads.Count;
+                int appliedChanges = pendingChangesCount;
+                pendingLogoUploads.Clear();
+                pendingChangesCount = 0;
+                UpdateApplyChangesButton();
+
+                LogDebug($"[Apply Changes] All changes applied! Images: {appliedImages}, DB changes: {appliedChanges}");
+                MessageBox.Show(
+                    $"All changes successfully applied to your PS5!\n\n" +
+                    $"  Logo images uploaded : {appliedImages}\n" +
+                    $"  Database modifications: {appliedChanges}",
+                    "Apply Changes — Success", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
             {
-                LogDebug("Error updating description: " + ex.Message);
-                MessageBox.Show("Failed to update description: " + ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                LogDebug("[Apply Changes] Error: " + ex.Message);
+                MessageBox.Show("Apply Changes failed: " + ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
             {
-                if (!string.IsNullOrEmpty(tempDbPath))
-                    try { if (File.Exists(tempDbPath)) File.Delete(tempDbPath); } catch { }
                 if (!string.IsNullOrEmpty(uploadCopyPath))
                     try { if (File.Exists(uploadCopyPath)) File.Delete(uploadCopyPath); } catch { }
+
+                // Re-enable UI
                 if (updateDescriptionButton != null) updateDescriptionButton.Enabled = true;
+                if (browseLogoButton  != null) browseLogoButton.Enabled  = true;
+                if (steamGridDbButton != null)
+                    steamGridDbButton.Enabled = settings.SteamGridDbEnabled && !string.IsNullOrWhiteSpace(settings.SteamGridDbApiKey);
+                if (connectButton != null) connectButton.Enabled = true;
+                // applyChangesButton is re-enabled only if there are still pending changes
+                UpdateApplyChangesButton();
                 this.Cursor = Cursors.Default;
             }
         }
 
         private async void ResultsDataGridView_Click(object sender, EventArgs e)
         {
-            if (logoPictureBox != null) logoPictureBox.Image = null;
+            if (logoPictureBox != null)
+            {
+                var oldImg = logoPictureBox.Image;
+                logoPictureBox.Image = null;
+                oldImg?.Dispose();
+            }
             if (resultsDataGridView == null || resultsDataGridView.SelectedRows.Count == 0) return;
 
             var row = resultsDataGridView.SelectedRows[0];
@@ -1308,6 +1678,45 @@ namespace PS5_Logo_Changer
             LogDebug("Selected: " + conceptName);
             LogDebug("Logo path: " + logoPath);
 
+            var chosenFileLabel = this.splitContainer.Panel2.Controls.Find("chosenFileLabel", true).FirstOrDefault() as Label;
+
+            // 1. If this game has a staged (pending) logo waiting to be applied, show it from local storage
+            if (!string.IsNullOrEmpty(conceptName) &&
+                pendingLogoUploads.TryGetValue(conceptName, out var pending) &&
+                !string.IsNullOrEmpty(pending.LocalFilePath) &&
+                File.Exists(pending.LocalFilePath))
+            {
+                try
+                {
+                    LogDebug($"[Preview] Loading staged local logo for '{conceptName}' from: {pending.LocalFilePath}");
+                    using (var fs = new FileStream(pending.LocalFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    using (var tempImg = Image.FromStream(fs))
+                    {
+                        var displayImg = new Bitmap(tempImg);
+                        if (logoPictureBox != null)
+                        {
+                            var old = logoPictureBox.Image;
+                            logoPictureBox.Image = displayImg;
+                            old?.Dispose();
+                        }
+                    }
+
+                    selectedLogoPngPath = pending.LocalFilePath;
+                    if (chosenFileLabel != null) chosenFileLabel.Text = Path.GetFileName(pending.LocalFilePath);
+
+                    LogDebug("Staged logo preview loaded.");
+                    return;
+                }
+                catch (Exception localEx)
+                {
+                    LogDebug("Staged logo load error: " + localEx.Message);
+                }
+            }
+
+            // Reset chosen file info if this game does not have a staged logo
+            selectedLogoPngPath = null;
+            if (chosenFileLabel != null) chosenFileLabel.Text = "No file selected";
+
             if (string.IsNullOrEmpty(logoPath)) { LogDebug("No logo path."); return; }
             if (!TryGetConnectionParams(out string ip, out int port)) return;
 
@@ -1319,8 +1728,19 @@ namespace PS5_Logo_Changer
                 {
                     try
                     {
-                        var img = Image.FromFile(tmpPath);
-                        logoPictureBox.Invoke(new Action(() => logoPictureBox.Image = img));
+                        using (var fs = new FileStream(tmpPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                        using (var tempImg = Image.FromStream(fs))
+                        {
+                            var displayImg = new Bitmap(tempImg);
+                            if (logoPictureBox != null)
+                            {
+                                logoPictureBox.Invoke(new Action(() => {
+                                    var old = logoPictureBox.Image;
+                                    logoPictureBox.Image = displayImg;
+                                    old?.Dispose();
+                                }));
+                            }
+                        }
                         LogDebug("Logo preview loaded.");
                     }
                     catch (Exception imgEx) { LogDebug("Image load error: " + imgEx.Message); }
@@ -1328,7 +1748,7 @@ namespace PS5_Logo_Changer
                 }
                 else LogDebug("Logo could not be downloaded.");
             }
-            catch (Exception ex) { LogDebug("Preview error: " + ex.Message); logoPictureBox.Image = null; }
+            catch (Exception ex) { LogDebug("Preview error: " + ex.Message); if (logoPictureBox != null) logoPictureBox.Image = null; }
         }
 
         private async Task<string> DownloadDatabaseFromFtpAsync(string ip, int port)
@@ -1487,11 +1907,6 @@ namespace PS5_Logo_Changer
                 MessageBox.Show("Error reading DB: " + ex.Message + "\nShowing sample data.", "Error", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 PopulateSampleData();
             }
-            finally
-            {
-                try { if (File.Exists(dbPath)) File.Delete(dbPath); } catch { }
-                LogDebug("Temp DB cleaned up.");
-            }
         }
 
         private async Task<int> UpdateLogoInDatabaseAsync(string dbPath, string conceptName, string newLogoPath)
@@ -1631,6 +2046,505 @@ namespace PS5_Logo_Changer
             if (idx < 0) return filePath;
             int len = (idx == jpeg) ? 5 : 4;
             return filePath.Substring(0, idx + len);
+        }
+    }
+
+    // =========================================================================
+    // SteamGridDB API Service
+    // =========================================================================
+
+    /// <summary>A game result returned by the SteamGridDB autocomplete search.</summary>
+    public class SteamGridGame
+    {
+        public long   Id          { get; set; }
+        public string Name        { get; set; } = "";
+        public int    ReleaseYear { get; set; }
+        public bool   Verified    { get; set; }
+    }
+
+    /// <summary>A single logo image result from SteamGridDB.</summary>
+    public class SteamGridLogo
+    {
+        public long   Id       { get; set; }
+        public string Url      { get; set; } = "";   // full-resolution PNG
+        public string ThumbUrl { get; set; } = "";   // preview thumbnail
+        public int    Width    { get; set; }
+        public int    Height   { get; set; }
+        public string Author   { get; set; } = "";
+        public string Style    { get; set; } = "";
+    }
+
+    public static class SteamGridDbService
+    {
+        private const string ApiBase = "https://www.steamgriddb.com/api/v2";
+
+        // Shared HttpClient — reused across calls to avoid socket exhaustion.
+        private static readonly HttpClient _http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+
+        // ------------------------------------------------------------------ //
+        // Search: find games matching a name query                            //
+        // ------------------------------------------------------------------ //
+
+        /// <summary>
+        /// Searches SteamGridDB for games matching <paramref name="query"/>.
+        /// Returns an ordered list (best match first). Throws <see cref="Exception"/>
+        /// with a user-readable message on any failure.
+        /// </summary>
+        public static async Task<List<SteamGridGame>> SearchGameAsync(string query, string apiKey)
+        {
+            if (string.IsNullOrWhiteSpace(apiKey))
+                throw new Exception("No SteamGridDB API key configured. Please add your key in Settings.");
+
+            string encoded = Uri.EscapeDataString(query.Trim());
+            string url     = $"{ApiBase}/search/autocomplete/{encoded}";
+
+            using var request = BuildRequest(HttpMethod.Get, url, apiKey);
+            HttpResponseMessage response;
+            try   { response = await _http.SendAsync(request); }
+            catch (Exception ex) { throw new Exception($"Network error contacting SteamGridDB: {ex.Message}"); }
+
+            string body = await response.Content.ReadAsStringAsync();
+            ThrowIfApiError(response.StatusCode, body);
+
+            var root = JsonNode.Parse(body);
+            var data = root?["data"]?.AsArray();
+            if (data == null)
+                throw new Exception("Unexpected response from SteamGridDB (no data field).");
+
+            var results = new List<SteamGridGame>();
+            foreach (var node in data)
+            {
+                if (node == null) continue;
+                int year = 0;
+                try
+                {
+                    long epoch = node["release_date"]?.GetValue<long>() ?? 0;
+                    if (epoch > 0)
+                        year = DateTimeOffset.FromUnixTimeSeconds(epoch).Year;
+                }
+                catch { /* field absent or not a number — leave year = 0 */ }
+                results.Add(new SteamGridGame
+                {
+                    Id          = node["id"]?.GetValue<long>() ?? 0,
+                    Name        = node["name"]?.GetValue<string>() ?? "",
+                    ReleaseYear = year,
+                    Verified    = node["verified"]?.GetValue<bool>() ?? false
+                });
+            }
+            return results;
+        }
+
+        // ------------------------------------------------------------------ //
+        // Logos: list all logos for a given SteamGridDB game ID              //
+        // ------------------------------------------------------------------ //
+
+        /// <summary>
+        /// Returns all static PNG logos for the given SteamGridDB game ID.
+        /// Throws <see cref="Exception"/> with a user-readable message on failure.
+        /// </summary>
+        public static async Task<List<SteamGridLogo>> GetLogosAsync(long gameId, string apiKey)
+        {
+            if (string.IsNullOrWhiteSpace(apiKey))
+                throw new Exception("No SteamGridDB API key configured. Please add your key in Settings.");
+
+            string url = $"{ApiBase}/logos/game/{gameId}?types=static&nsfw=false&mimes=image%2Fpng";
+
+            using var request = BuildRequest(HttpMethod.Get, url, apiKey);
+            HttpResponseMessage response;
+            try   { response = await _http.SendAsync(request); }
+            catch (Exception ex) { throw new Exception($"Network error contacting SteamGridDB: {ex.Message}"); }
+
+            string body = await response.Content.ReadAsStringAsync();
+            ThrowIfApiError(response.StatusCode, body);
+
+            var root = JsonNode.Parse(body);
+            var data = root?["data"]?.AsArray();
+            if (data == null)
+                throw new Exception("Unexpected response from SteamGridDB (no data field).");
+
+            var logos = new List<SteamGridLogo>();
+            foreach (var node in data)
+            {
+                if (node == null) continue;
+                string? authorName = node["author"]?["name"]?.GetValue<string>() ?? "";
+                logos.Add(new SteamGridLogo
+                {
+                    Id       = node["id"]?.GetValue<long>() ?? 0,
+                    Url      = node["url"]?.GetValue<string>()   ?? "",
+                    ThumbUrl = node["thumb"]?.GetValue<string>() ?? "",
+                    Width    = (int)(node["width"]?.GetValue<double>()  ?? 0),
+                    Height   = (int)(node["height"]?.GetValue<double>() ?? 0),
+                    Author   = authorName ?? "",
+                    Style    = node["style"]?.GetValue<string>() ?? ""
+                });
+            }
+            return logos;
+        }
+
+        // ------------------------------------------------------------------ //
+        // Download: fetch a logo URL and save to a local temp file           //
+        // ------------------------------------------------------------------ //
+
+        /// <summary>
+        /// Downloads the logo at <paramref name="logoUrl"/> and saves it to
+        /// <c>%TEMP%\PS5_Logo_Changer\&lt;sanitizedGameName&gt;_sgdb.png</c>.
+        /// Returns the full local file path.
+        /// </summary>
+        public static async Task<string> DownloadLogoToTempAsync(string logoUrl, string sanitizedGameName)
+        {
+            if (string.IsNullOrWhiteSpace(logoUrl))
+                throw new Exception("Logo URL is empty.");
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "PS5_Logo_Changer");
+            Directory.CreateDirectory(tempDir);
+
+            // Sanitize the filename portion so it is safe on disk.
+            string safeFile = Regex.Replace(sanitizedGameName, @"[^a-zA-Z0-9_\-]", "_");
+            string destPath = Path.Combine(tempDir, safeFile + "_sgdb.png");
+
+            using var response = await _http.GetAsync(logoUrl);
+            if (!response.IsSuccessStatusCode)
+                throw new Exception($"Failed to download logo ({(int)response.StatusCode}).");
+
+            byte[] bytes = await response.Content.ReadAsByteArrayAsync();
+            await File.WriteAllBytesAsync(destPath, bytes);
+            return destPath;
+        }
+
+        // ------------------------------------------------------------------ //
+        // Helpers                                                              //
+        // ------------------------------------------------------------------ //
+
+        private static HttpRequestMessage BuildRequest(HttpMethod method, string url, string apiKey)
+        {
+            var req = new HttpRequestMessage(method, url);
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            return req;
+        }
+
+        /// <summary>Inspects the HTTP status and JSON errors array; throws with a readable message.</summary>
+        private static void ThrowIfApiError(HttpStatusCode statusCode, string body)
+        {
+            if (statusCode == HttpStatusCode.OK) return;
+
+            // Try to extract the first error string from {"errors":["..."]}
+            string detail = "";
+            try
+            {
+                var root = JsonNode.Parse(body);
+                var errors = root?["errors"]?.AsArray();
+                if (errors != null && errors.Count > 0)
+                    detail = errors[0]?.GetValue<string>() ?? "";
+            }
+            catch { }
+
+            string msg = (int)statusCode switch
+            {
+                401 => "SteamGridDB rejected the API key — please check it in Settings.",
+                403 => "SteamGridDB access forbidden (403).",
+                404 => "SteamGridDB found nothing for that search (404).",
+                429 => "SteamGridDB rate limit hit — please wait a moment and try again.",
+                _   => string.IsNullOrEmpty(detail)
+                           ? $"SteamGridDB returned HTTP {(int)statusCode}."
+                           : $"SteamGridDB error: {detail} (HTTP {(int)statusCode})."
+            };
+            throw new Exception(msg);
+        }
+    }
+
+    // =========================================================================
+    // SteamGridDB Logo Picker  (Phase 4 — full implementation)
+    // =========================================================================
+    public class SteamGridLogoPickerForm : Form
+    {
+        // ---- Colours matching the main app dark theme ----
+        private static readonly Color BgDark      = Color.FromArgb(18,  22,  31);
+        private static readonly Color BgPanel     = Color.FromArgb(24,  30,  40);
+        private static readonly Color BgCard      = Color.FromArgb(30,  37,  50);
+        private static readonly Color BorderNorm  = Color.FromArgb(46,  56,  70);
+        private static readonly Color BorderSel   = Color.FromArgb(45, 135, 245);
+        private static readonly Color TextPrim    = Color.FromArgb(235, 240, 248);
+        private static readonly Color TextMuted   = Color.FromArgb(138, 153, 173);
+        private static readonly Color BtnBlue     = Color.FromArgb(45,  135, 245);
+        private static readonly Color BtnDark     = Color.FromArgb(34,  41,  54);
+
+        private const int CardW  = 260;   // card width
+        private const int CardH  = 175;   // card height  (thumb + label)
+        private const int ThumbW = 244;   // thumb fills card width minus padding
+        private const int ThumbH = 135;   // thumb height — wide aspect for logos
+        private const int Pad    = 8;     // uniform inner padding
+
+        public SteamGridLogo? SelectedLogo { get; private set; }
+
+        private readonly List<SteamGridLogo> _logos;
+        private Panel? _selectedCard = null;
+        private Button _selectBtn;
+
+        public SteamGridLogoPickerForm(string gameName, List<SteamGridLogo> logos)
+        {
+            _logos = logos;
+
+            // ---- Form chrome ----
+            Text            = $"SteamGridDB Logos  —  {gameName}";
+            Size            = new Size(940, 620);
+            MinimumSize     = new Size(700, 480);
+            StartPosition   = FormStartPosition.CenterParent;
+            BackColor       = BgDark;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            Font            = new Font("Segoe UI", 9F);
+
+            BuildUI(gameName, logos);
+        }
+
+        // -----------------------------------------------------------------
+        private void BuildUI(string gameName, List<SteamGridLogo> logos)
+        {
+            // ---- Header ----
+            var header = new Panel {
+                Dock = DockStyle.Top, Height = 56, BackColor = Color.FromArgb(20, 25, 34)
+            };
+            header.Paint += (s, e) => {
+                using var pen = new Pen(BorderNorm, 1);
+                e.Graphics.DrawLine(pen, 0, header.Height - 1, header.Width, header.Height - 1);
+            };
+
+            var titleLbl = new Label {
+                Text      = $"Select a Logo for  \"{gameName}\"",
+                Font      = new Font("Segoe UI", 12F, FontStyle.Bold),
+                ForeColor = TextPrim,
+                BackColor = Color.Transparent,
+                AutoSize  = true,
+                Location  = new Point(16, 14)
+            };
+            var countLbl = new Label {
+                Text      = $"{logos.Count} result{(logos.Count == 1 ? "" : "s")} found",
+                Font      = new Font("Segoe UI", 9F),
+                ForeColor = TextMuted,
+                BackColor = Color.Transparent,
+                AutoSize  = true
+            };
+            countLbl.Location = new Point(header.Width - countLbl.Width - 16, 19);
+            countLbl.Anchor   = AnchorStyles.Top | AnchorStyles.Right;
+            header.Controls.Add(titleLbl);
+            header.Controls.Add(countLbl);
+
+            // ---- Scrollable card area ----
+            var flow = new FlowLayoutPanel {
+                Dock          = DockStyle.Fill,
+                AutoScroll    = true,
+                BackColor     = BgDark,
+                Padding       = new Padding(10),
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents  = true
+            };
+
+            // ---- Footer (buttons) ----
+            var footer = new Panel {
+                Dock      = DockStyle.Bottom,
+                Height    = 56,
+                BackColor = Color.FromArgb(20, 25, 34)
+            };
+            footer.Paint += (s, e) => {
+                using var pen = new Pen(BorderNorm, 1);
+                e.Graphics.DrawLine(pen, 0, 0, footer.Width, 0);
+            };
+
+            _selectBtn = new Button {
+                Text      = "Select Logo",
+                Width     = 130,
+                Height    = 34,
+                FlatStyle = FlatStyle.Flat,
+                Font      = new Font("Segoe UI", 9.5F, FontStyle.Bold),
+                ForeColor = Color.White,
+                BackColor = BtnBlue,
+                Enabled   = false,
+                Anchor    = AnchorStyles.Right | AnchorStyles.Top
+            };
+            _selectBtn.FlatAppearance.BorderSize         = 1;
+            _selectBtn.FlatAppearance.BorderColor        = Color.FromArgb(90, 170, 255);
+            _selectBtn.FlatAppearance.MouseOverBackColor = Color.FromArgb(65, 155, 255);
+            _selectBtn.Location = new Point(footer.Width - _selectBtn.Width - 16, 11);
+            _selectBtn.Click   += (s, e) => { DialogResult = DialogResult.OK; Close(); };
+
+            var cancelBtn = new Button {
+                Text      = "Cancel",
+                Width     = 100,
+                Height    = 34,
+                FlatStyle = FlatStyle.Flat,
+                Font      = new Font("Segoe UI", 9.5F, FontStyle.Bold),
+                ForeColor = TextPrim,
+                BackColor = BtnDark,
+                Anchor    = AnchorStyles.Right | AnchorStyles.Top
+            };
+            cancelBtn.FlatAppearance.BorderSize         = 1;
+            cancelBtn.FlatAppearance.BorderColor        = BorderNorm;
+            cancelBtn.FlatAppearance.MouseOverBackColor = Color.FromArgb(46, 56, 72);
+            cancelBtn.Location = new Point(footer.Width - _selectBtn.Width - cancelBtn.Width - 28, 11);
+            cancelBtn.Click   += (s, e) => { DialogResult = DialogResult.Cancel; Close(); };
+
+            footer.Controls.Add(_selectBtn);
+            footer.Controls.Add(cancelBtn);
+            footer.Resize += (s, e) => {
+                _selectBtn.Location = new Point(footer.Width - _selectBtn.Width - 16, 11);
+                cancelBtn.Location  = new Point(footer.Width - _selectBtn.Width - cancelBtn.Width - 28, 11);
+            };
+
+            // ---- Build cards (placeholders first, thumbnails load async) ----
+            foreach (var logo in logos)
+            {
+                var card = BuildCard(logo);
+                flow.Controls.Add(card);
+            }
+
+            // ---- Assemble ----
+            Controls.Add(flow);
+            Controls.Add(header);
+            Controls.Add(footer);
+
+            // ---- Load thumbnails asynchronously after form shows ----
+            Shown += async (s, e) => await LoadThumbnailsAsync(flow, logos);
+        }
+
+        // -----------------------------------------------------------------
+        private Panel BuildCard(SteamGridLogo logo)
+        {
+            var card = new Panel {
+                Width     = CardW,
+                Height    = CardH,
+                BackColor = BgCard,
+                Margin    = new Padding(6),
+                Cursor    = Cursors.Hand,
+                Tag       = logo
+            };
+
+            // ---- Border + selection highlight drawn via Paint ----
+            card.Paint += (s, e) => {
+                bool isSel = _selectedCard == card;
+                // Outer border
+                using var pen = new Pen(isSel ? BorderSel : BorderNorm, isSel ? 2 : 1);
+                e.Graphics.DrawRectangle(pen, 0, 0, card.Width - 1, card.Height - 1);
+                // Subtle blue tint fill when selected
+                if (isSel)
+                {
+                    using var hlBrush = new SolidBrush(Color.FromArgb(18, 45, 135, 245));
+                    e.Graphics.FillRectangle(hlBrush, 1, 1, card.Width - 2, card.Height - 2);
+                    // Blue accent bar along the bottom edge
+                    using var barBrush = new SolidBrush(BorderSel);
+                    e.Graphics.FillRectangle(barBrush, 2, card.Height - 4, card.Width - 4, 3);
+                }
+            };
+
+            // ---- Thumbnail (top, full card width minus padding) ----
+            var thumb = new PictureBox {
+                Width     = ThumbW,
+                Height    = ThumbH,
+                Location  = new Point(Pad, Pad),
+                BackColor = Color.FromArgb(20, 25, 34),
+                SizeMode  = PictureBoxSizeMode.Zoom,
+                Name      = "thumb"
+            };
+            thumb.Paint += (s, e) => {
+                using var pen = new Pen(BorderNorm, 1);
+                e.Graphics.DrawRectangle(pen, 0, 0, thumb.Width - 1, thumb.Height - 1);
+                if (thumb.Image == null)
+                {
+                    var r   = new Rectangle(0, 0, thumb.Width, thumb.Height);
+                    var fmt = new StringFormat { Alignment = StringAlignment.Center,
+                                                LineAlignment = StringAlignment.Center };
+                    e.Graphics.DrawString("Loading...", new Font("Segoe UI", 8F),
+                        new SolidBrush(TextMuted), r, fmt);
+                }
+            };
+
+            // ---- Dimensions label (centred below thumbnail) ----
+            int lblY   = Pad + ThumbH + 6;
+            int lblH   = CardH - lblY - Pad;
+            var dimLbl = new Label {
+                Text      = $"{logo.Width} × {logo.Height}",
+                Font      = new Font("Segoe UI", 8F, FontStyle.Bold),
+                ForeColor = TextMuted,
+                BackColor = Color.Transparent,
+                AutoSize  = false,
+                Width     = ThumbW,
+                Height    = lblH,
+                Location  = new Point(Pad, lblY),
+                TextAlign = ContentAlignment.MiddleCenter
+            };
+
+            card.Controls.Add(thumb);
+            card.Controls.Add(dimLbl);
+
+            // ---- Selection logic ----
+            void SelectThis()
+            {
+                var prev = _selectedCard;
+                _selectedCard = card;
+                SelectedLogo  = (SteamGridLogo)card.Tag!;
+                _selectBtn.Enabled = true;
+
+                prev?.Invalidate();
+                card.Invalidate();
+            }
+
+            card.Click   += (s, e) => SelectThis();
+            thumb.Click  += (s, e) => SelectThis();
+            dimLbl.Click += (s, e) => SelectThis();
+
+            // Double-click confirms immediately
+            card.DoubleClick  += (s, e) => { SelectThis(); DialogResult = DialogResult.OK; Close(); };
+            thumb.DoubleClick += (s, e) => { SelectThis(); DialogResult = DialogResult.OK; Close(); };
+
+            // ---- Hover highlight ----
+            void OnEnter(object? s, EventArgs e)
+            {
+                if (_selectedCard != card) { card.BackColor = Color.FromArgb(36, 44, 58); card.Invalidate(); }
+            }
+            void OnLeave(object? s, EventArgs e)
+            {
+                if (_selectedCard != card) { card.BackColor = BgCard; card.Invalidate(); }
+            }
+
+            card.MouseEnter  += OnEnter;
+            thumb.MouseEnter += OnEnter;
+            dimLbl.MouseEnter += OnEnter;
+            card.MouseLeave  += (s, e) => {
+                if (!card.ClientRectangle.Contains(card.PointToClient(Cursor.Position)))
+                    OnLeave(s, e);
+            };
+
+            return card;
+        }
+
+        // -----------------------------------------------------------------
+        private async Task LoadThumbnailsAsync(FlowLayoutPanel flow, List<SteamGridLogo> logos)
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            var cards = flow.Controls.OfType<Panel>().ToList();
+
+            for (int i = 0; i < cards.Count && i < logos.Count; i++)
+            {
+                if (IsDisposed) break;
+                var logo = logos[i];
+                var card = cards[i];
+                if (string.IsNullOrEmpty(logo.ThumbUrl)) continue;
+
+                try
+                {
+                    byte[] data  = await http.GetByteArrayAsync(logo.ThumbUrl);
+                    using var ms = new MemoryStream(data);
+                    var img = Image.FromStream(ms);
+
+                    if (!IsDisposed && card.IsHandleCreated)
+                    {
+                        card.Invoke((Action)(() => {
+                            var tb = card.Controls.Find("thumb", false).FirstOrDefault() as PictureBox;
+                            if (tb != null) { tb.Image = img; tb.Invalidate(); }
+                        }));
+                    }
+                }
+                catch { /* thumbnail failed — placeholder stays */ }
+            }
         }
     }
 

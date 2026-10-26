@@ -1,0 +1,16 @@
+# Build results
+[Bb]in/
+[Oo]bj/
+
+# Visual Studio / VS Code
+.vscode/
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Tooling & Reference folders
+.claude/
+PS5_ArtSwap-main/
+CHANGES_SUMMARY.md
